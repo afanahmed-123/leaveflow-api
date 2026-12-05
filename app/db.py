@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+from fastapi import Request
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -69,8 +70,25 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
 
 
-def get_db(request) -> Iterator[Session]:
-    """FastAPI dependency: one session and one transaction per request."""
+def create_schema(engine: Engine) -> None:
+    """Create all tables and indexes if they do not exist.
+
+    Imported here rather than at module import time so ``app.db`` can be used
+    by the domain-only tests without pulling in the ORM mapping.
+    """
+    from app.models import Base
+
+    Base.metadata.create_all(engine)
+
+
+def get_db(request: Request) -> Iterator[Session]:
+    """FastAPI dependency: one session and one transaction per request.
+
+    The session commits when the endpoint returns normally and rolls back when
+    anything propagates, including domain errors that an exception handler later
+    turns into 4xx responses. FastAPI resumes a yield dependency with the
+    exception, so a failed request can never leave a partial write committed.
+    """
     session_factory: sessionmaker[Session] = request.app.state.session_factory
     session = session_factory()
     try:

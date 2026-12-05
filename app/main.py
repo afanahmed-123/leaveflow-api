@@ -7,9 +7,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api.errors import install_error_handlers
-from app.api.routers import health
+from app.api.routers import balances, employees, health, holidays, leave_types
 from app.config import Settings, get_settings
-from app.db import create_engine_from_settings, create_session_factory
+from app.db import create_engine_from_settings, create_schema, create_session_factory
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -19,8 +19,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        # Step 2 will create tables here with Base.metadata.create_all(engine).
-        # Keeping the hook in place now means startup behaviour has one home.
+        # Idempotent: create_all only issues DDL for tables that are missing.
+        # Alembic replaces this once the schema starts evolving (post-MVP).
+        create_schema(engine)
         yield
         engine.dispose()
 
@@ -39,6 +40,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     install_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(employees.router)
+    app.include_router(leave_types.router)
+    app.include_router(holidays.router)
+    app.include_router(balances.router)
 
     return app
 

@@ -11,7 +11,13 @@ from datetime import date
 
 import pytest
 
-from app.domain.rules import ExistingLeave, LeaveStatus, ensure_has_working_days, find_overlap
+from app.domain.rules import (
+    ExistingLeave,
+    LeaveStatus,
+    ensure_before_start,
+    ensure_has_working_days,
+    find_overlap,
+)
 from app.errors import (
     BadDateOrderError,
     CrossYearRequestError,
@@ -93,3 +99,18 @@ def test_blocking_statuses_overlap(status):
 @pytest.mark.parametrize("status", [LeaveStatus.REJECTED, LeaveStatus.CANCELLED])
 def test_non_blocking_statuses_do_not_overlap(status):
     assert find_overlap(d("2026-01-09"), d("2026-01-12"), [_leave(status)]) is None
+
+
+# --- Cancellation date guard ----------------------------------------------
+
+
+def test_cancel_allowed_the_day_before_start():
+    ensure_before_start(today=d("2026-01-04"), start_date=d("2026-01-05"))
+
+
+@pytest.mark.parametrize("today", ["2026-01-05", "2026-01-06", "2026-02-01"])
+def test_cancel_rejected_on_or_after_start(today):
+    from app.errors import InvalidTransitionError
+
+    with pytest.raises(InvalidTransitionError):
+        ensure_before_start(today=d(today), start_date=d("2026-01-05"))

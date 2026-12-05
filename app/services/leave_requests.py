@@ -18,7 +18,7 @@ cannot interleave with another writer; see ``app/db.py``.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
@@ -29,6 +29,8 @@ from app.domain.rules import (
     ExistingLeave,
     LeaveStatus,
     Role,
+    ensure_before_start,
+    ensure_can_cancel,
     ensure_can_decide,
     ensure_has_working_days,
     ensure_transition,
@@ -250,6 +252,88 @@ def reject_leave_request(
     db: Session, actor: Actor, request_id: int, note: str | None = None
 ) -> LeaveRequest:
     return _decide(db, actor, request_id, LeaveStatus.REJECTED, note)
+
+
+def cancel_leave_request(
+    db: Session,
+    actor: Actor,
+    request_id: int,
+    *,
+    today: date | None = None,
+) -> LeaveRequest:
+    """Cancel the caller's own pending or approved leave.
+
+    Rules:
+    * only the requesting employee may cancel (403 otherwise, including
+      managers and HR);
+    * only ``pending`` and ``approved`` are cancellable (409 otherwise);
+    * the leave must not have started yet (409 on or after ``start_date``);
+    * cancelling ``approved`` leave refunds its days atomically.
+
+    Concurrency: the status compare-and-set happens before the refund, so of
+    several concurrent cancellations exactly one changes the row and refunds.
+    The others match zero rows and get 409, never a second refund.
+    """
+    # UTC to match stored timestamps; a local date could disagree near midnight.
+    today = today or datetime.now(timezone.utc).date()
+
+    request = db.get(LeaveRequest, request_id)
+    if request is None:
+        raise NotFoundError(f"Leave request {request_id} does not exist.")
+
+    ensure_can_cancel(actor, request.employee_id)
+    ensure_transition(request.status, LeaveStatus.CANCELLED)
+
+    # Applies to both pending and approved leave: an approved leave that has
+    # begun cannot be revoked, and cancelling a pending one after its start
+    # date is equally meaningless.
+    ensure_before_start(today, request.start_date)
+
+    was_approved = request.status is LeaveStatus.APPROVED
+
+    moved = db.execute(
+        update(LeaveRequest)
+        .where(
+            LeaveRequest.id == request.id,
+            # True compare-and-set against the status we read. Matching any
+            # cancellable status would let a concurrent approval (on a database
+            # without SQLite's upfront write lock) flip the row, and we would
+            # then mark it cancelled without refunding the days just deducted.
+            LeaveRequest.status == request.status,
+        )
+        .values(
+            status=LeaveStatus.CANCELLED,
+            # ``decision_note``/``decided_by``/``decided_at`` are deliberately
+            # left alone: they record the manager's decision, which stays part
+            # of the audit trail after a cancellation.
+            updated_at=utcnow(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if moved.rowcount != 1:
+        # Lost a race with another cancel/decision.
+        raise InvalidTransitionError(
+            "This leave request can no longer be cancelled. Refresh and try again."
+        )
+
+    if was_approved:
+        refunded = balance_service.try_refund(
+            db,
+            request.employee_id,
+            request.leave_type_id,
+            request.leave_year,
+            request.working_days,
+        )
+        if not refunded:
+            # Rolls the cancellation back too; never leave a cancelled-but-not-
+            # refunded approved request behind.
+            raise InvalidTransitionError(
+                "The leave balance could not be refunded cleanly. Contact an administrator."
+            )
+
+    db.expire(request)
+    db.refresh(request)
+    return request
 
 
 # --- Querying --------------------------------------------------------------

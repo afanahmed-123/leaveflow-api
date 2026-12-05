@@ -116,6 +116,38 @@ def try_deduct(
     return db.execute(statement).rowcount == 1
 
 
+def try_refund(
+    db: Session,
+    employee_id: int,
+    leave_type_id: int,
+    year: int,
+    days: int,
+) -> bool:
+    """Atomically return ``days`` to a balance after a cancellation.
+
+    Mirrors :func:`try_deduct`: one conditional UPDATE (``used_days >= :days``)
+    so a concurrent cancel cannot push ``used_days`` below zero, and a request
+    refunded twice cannot hand back days that were never taken. Returns
+    ``False`` only when no row matched, which for an approved request would
+    mean the balance row is missing; the caller treats that as a conflict.
+    """
+    if days <= 0:
+        return True
+
+    statement = (
+        update(LeaveBalance)
+        .where(
+            LeaveBalance.employee_id == employee_id,
+            LeaveBalance.leave_type_id == leave_type_id,
+            LeaveBalance.year == year,
+            LeaveBalance.used_days >= days,
+        )
+        .values(used_days=LeaveBalance.used_days - days, updated_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    return db.execute(statement).rowcount == 1
+
+
 def list_balances_for_employee(
     db: Session,
     employee_id: int,

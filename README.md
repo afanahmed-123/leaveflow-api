@@ -8,9 +8,15 @@ balances can never go negative.
 
 ## Status
 
-Steps 0-4 are complete: scaffolding, pure domain rules, persistence with reference data,
-leave request submission and listing, and transactional approval/rejection. Step 5
-(cancellation and refunds) is next.
+All five steps are complete: scaffolding, pure domain rules, persistence with reference
+data, submission and listing, transactional approval/rejection, and cancellation with
+refunds.
+
+### What is intentionally out of scope
+
+Half-day leave, automatic year-end carry-over, approval delegation, and real
+authentication are not implemented. Identity remains the `X-User-Id` development stub
+described below.
 
 ## Quickstart
 
@@ -56,6 +62,7 @@ curl.exe -H "X-User-Id: 4" http://127.0.0.1:8000/employees
 | `POST` / `GET` | `/leave-requests` | Any active employee writes (for themselves) |
 | `GET` | `/leave-requests/{id}` | Self, HR, or a manager |
 | `POST` | `/leave-requests/{id}/approve`, `/reject` | Managers only, never their own |
+| `POST` | `/leave-requests/{id}/cancel` | The requesting employee only |
 
 Reading balances provisions any missing rows for that employee, leave type, and year,
 snapshotting `entitled_days` from the leave type at that moment. Editing a leave type
@@ -182,6 +189,24 @@ If a burst of writers exceeds SQLite's 5s lock wait, the database's "locked" err
 translated to `409 CONCURRENT_MODIFICATION` (retryable) rather than surfacing as a 500.
 `tests/integration/test_concurrency.py` exercises these with real threads.
 
+### Cancelling
+
+The requesting employee (not a manager or HR, unless they are the requester) may cancel
+their own `pending` or `approved` leave. The optional body is `{"note": "..."}`.
+
+| Check | Failure |
+| --- | --- |
+| Caller is the requester | `403 FORBIDDEN` |
+| Request exists | `404 NOT_FOUND` |
+| Request is `pending` or `approved` | `409 INVALID_TRANSITION` |
+| Leave has not started (`today < start_date`) | `409 INVALID_TRANSITION` |
+
+Cancelling `pending` leave changes no balance. Cancelling `approved` leave refunds its
+`working_days` in the same transaction: the status compare-and-set happens first, so of
+several concurrent cancels exactly one wins and refunds, and the rest get `409`. The
+refund is a conditional update (`used_days >= working_days`) so the balance can never go
+negative even if data were inconsistent; a failed refund rolls the cancellation back.
+
 ## Database safety nets
 
 Constraints in the schema mirror the application rules, so no code path can persist
@@ -191,4 +216,5 @@ case-insensitive employee emails and leave type names, and one row per holiday d
 
 ## Roadmap
 
-- **Step 5:** cancellation, refunds, and end-to-end hardening.
+The MVP is complete. Natural next steps: real authentication, Alembic migrations, and
+Postgres row locks to replace the global `BEGIN IMMEDIATE` write serialization.

@@ -106,6 +106,21 @@ def reject_leave_request(
     )
 
 
+@router.post("/{request_id}/cancel", response_model=LeaveRequestOut)
+def cancel_leave_request(
+    request_id: int,
+    db: DbSession,
+    actor: Annotated[Actor, Depends(get_actor)],
+) -> LeaveRequest:
+    """The requesting employee cancels their own pending or approved leave.
+
+    Approved leave is allowed only before it starts and refunds its days
+    atomically. 403 for anyone but the requester, 409 once rejected/cancelled
+    or on/after the start date.
+    """
+    return service.cancel_leave_request(db, actor, request_id)
+
+
 @router.get("/{request_id}", response_model=LeaveRequestOut)
 def get_leave_request(
     request_id: int,

@@ -52,6 +52,13 @@ class NoWorkingDaysError(ValidationError):
         return "The requested range contains no working days."
 
 
+class InactiveLeaveTypeError(ValidationError):
+    code = "LEAVE_TYPE_INACTIVE"
+
+    def default_message(self) -> str:
+        return "This leave type is not available for new requests."
+
+
 class AuthenticationError(DomainError):
     status_code = 401
     code = "NOT_AUTHENTICATED"

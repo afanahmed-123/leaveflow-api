@@ -8,9 +8,9 @@ balances can never go negative.
 
 ## Status
 
-Steps 0-2 are complete: project scaffolding, the pure domain rules, and the persistence
-layer with reference-data endpoints and seed data. Steps 3-5 (leave request submission,
-approval, cancellation) are next.
+Steps 0-3 are complete: scaffolding, pure domain rules, persistence with reference data,
+and leave request submission plus listing. Steps 4-5 (approval/rejection with balance
+deduction, then cancellation/refunds) are next.
 
 ## Quickstart
 
@@ -53,10 +53,46 @@ curl.exe -H "X-User-Id: 4" http://127.0.0.1:8000/employees
 | `POST` / `GET` | `/leave-types` | HR writes; any active employee reads |
 | `POST` / `GET` | `/holidays`, `DELETE /holidays/{id}` | HR writes; any active employee reads |
 | `GET` | `/leave-balances?employee_id=&year=` | Self, HR, or a manager |
+| `POST` / `GET` | `/leave-requests` | Any active employee writes (for themselves) |
+| `GET` | `/leave-requests/{id}` | Self, HR, or a manager |
 
 Reading balances provisions any missing rows for that employee, leave type, and year,
 snapshotting `entitled_days` from the leave type at that moment. Editing a leave type
 later does not rewrite existing balances.
+
+### Submitting a leave request
+
+The requester is always the caller from `X-User-Id`; the create payload has no
+`employee_id`. Submission validates, in order:
+
+| Check | Failure |
+| --- | --- |
+| `end_date >= start_date` | `400 DATE_ORDER_INVALID` |
+| Start and end in the same calendar year | `400 CROSS_YEAR_NOT_ALLOWED` |
+| Leave type exists / is active | `404 NOT_FOUND` / `400 LEAVE_TYPE_INACTIVE` |
+| Range contains working days (weekends and holidays excluded) | `400 NO_WORKING_DAYS` |
+| No `pending`/`approved` overlap for that employee, any leave type | `409 OVERLAP` |
+| `remaining_days >= working_days` | `409 INSUFFICIENT_BALANCE` |
+
+`working_days` is snapshotted at submission; adding a holiday later does not change an
+existing request. Balance is checked but **not** deducted until approval.
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/leave-requests `
+  -H "X-User-Id: 1" -H "Content-Type: application/json" `
+  -d '{\"leave_type_id\": 1, \"start_date\": \"2026-01-05\", \"end_date\": \"2026-01-09\"}'
+```
+
+### Listing leave requests
+
+`GET /leave-requests` supports `page`, `page_size`, `status`, `leave_type_id`,
+`employee_id`, `start_date`, and `end_date` (the date filters select requests whose leave
+period intersects the window). Results are newest first, with `id` breaking ties so pages
+never duplicate or skip rows.
+
+Employees see only their own requests regardless of `employee_id`. Managers and HR see all
+requests and may filter by employee; the payload does not expose decision notes to
+non-deciders because those fields are not yet written.
 
 Configuration is read from the environment:
 
@@ -121,6 +157,5 @@ case-insensitive employee emails and leave type names, and one row per holiday d
 
 ## Roadmap
 
-- **Step 3:** submit and query leave requests with pagination and filters.
 - **Step 4:** transactional approval/rejection with concurrency protection.
 - **Step 5:** cancellation, refunds, and end-to-end hardening.

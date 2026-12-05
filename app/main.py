@@ -7,7 +7,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api.errors import install_error_handlers
-from app.api.routers import balances, employees, health, holidays, leave_types
+from app.api.routers import (
+    balances,
+    employees,
+    health,
+    holidays,
+    leave_requests,
+    leave_types,
+)
 from app.config import Settings, get_settings
 from app.db import create_engine_from_settings, create_schema, create_session_factory
 
@@ -44,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(leave_types.router)
     app.include_router(holidays.router)
     app.include_router(balances.router)
+    app.include_router(leave_requests.router)
 
     return app
 

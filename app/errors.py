@@ -117,3 +117,10 @@ class InsufficientBalanceError(ConflictError):
 
     def default_message(self) -> str:
         return "The employee does not have enough leave balance."
+
+
+class ConcurrentModificationError(ConflictError):
+    code = "CONCURRENT_MODIFICATION"
+
+    def default_message(self) -> str:
+        return "Another change is in progress for this request. Retry shortly."

@@ -20,25 +20,29 @@ from __future__ import annotations
 
 from datetime import date
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.domain.rules import (
     BLOCKING_STATUSES,
+    Actor,
     ExistingLeave,
     LeaveStatus,
     Role,
+    ensure_can_decide,
     ensure_has_working_days,
+    ensure_transition,
     find_overlap,
 )
 from app.errors import (
     AuthorizationError,
     InactiveLeaveTypeError,
     InsufficientBalanceError,
+    InvalidTransitionError,
     NotFoundError,
     OverlapError,
 )
-from app.models import Employee, Holiday, LeaveBalance, LeaveRequest, LeaveType
+from app.models import Employee, Holiday, LeaveRequest, LeaveType, utcnow
 from app.schemas.leave_request import LeaveRequestCreate
 from app.services import balances as balance_service
 
@@ -54,21 +58,28 @@ def _holiday_dates(db: Session, start: date, end: date) -> set[date]:
 
 
 def _existing_leave(
-    db: Session, employee_id: int, start: date, end: date
+    db: Session,
+    employee_id: int,
+    start: date,
+    end: date,
+    *,
+    exclude_request_id: int | None = None,
+    statuses: frozenset[LeaveStatus] | None = None,
 ) -> list[ExistingLeave]:
-    rows = db.execute(
-        select(
-            LeaveRequest.id,
-            LeaveRequest.start_date,
-            LeaveRequest.end_date,
-            LeaveRequest.status,
-        ).where(
-            LeaveRequest.employee_id == employee_id,
-            LeaveRequest.status.in_(BLOCKING_STATUSES),
-            LeaveRequest.start_date <= end,
-            LeaveRequest.end_date >= start,
-        )
-    ).all()
+    statement = select(
+        LeaveRequest.id,
+        LeaveRequest.start_date,
+        LeaveRequest.end_date,
+        LeaveRequest.status,
+    ).where(
+        LeaveRequest.employee_id == employee_id,
+        LeaveRequest.status.in_(statuses or BLOCKING_STATUSES),
+        LeaveRequest.start_date <= end,
+        LeaveRequest.end_date >= start,
+    )
+    if exclude_request_id is not None:
+        statement = statement.where(LeaveRequest.id != exclude_request_id)
+    rows = db.execute(statement).all()
     return [
         ExistingLeave(
             id=row.id,
@@ -132,6 +143,113 @@ def create_leave_request(
     db.flush()
     db.refresh(request)
     return request
+
+
+# --- Decisions -------------------------------------------------------------
+
+
+def _decide(
+    db: Session,
+    actor: Actor,
+    request_id: int,
+    target: LeaveStatus,
+    note: str | None,
+) -> LeaveRequest:
+    """Move a request ``pending -> target`` with all the guards applied.
+
+    Runs inside the request transaction (``BEGIN IMMEDIATE`` on SQLite), so the
+    overlap/balance reads below cannot interleave with another writer. Every
+    failure raises before any write to this request is committed.
+    """
+    request = db.get(LeaveRequest, request_id)
+    if request is None:
+        raise NotFoundError(f"Leave request {request_id} does not exist.")
+
+    # 403s first: a non-manager should not learn a request's current status.
+    ensure_can_decide(actor, request.employee_id)
+    ensure_transition(request.status, target)
+
+    if target is LeaveStatus.APPROVED:
+        # A request approved after this one was submitted may now conflict.
+        #
+        # Only *approved* rows are checked here. Pending rows are already
+        # excluded at submission, and blocking on them would deadlock two
+        # overlapping pending requests: each approval would refuse because of
+        # the other, so neither could ever be approved. Against approved rows
+        # exactly one of a set of competing overlapping approvals wins, and
+        # the rest see the winner and get 409 OVERLAP.
+        overlap = find_overlap(
+            request.start_date,
+            request.end_date,
+            _existing_leave(
+                db,
+                request.employee_id,
+                request.start_date,
+                request.end_date,
+                exclude_request_id=request.id,
+                statuses=frozenset({LeaveStatus.APPROVED}),
+            ),
+            exclude_request_id=request.id,
+        )
+        if overlap is not None:
+            raise OverlapError(
+                "This request now overlaps another approved leave "
+                f"(#{overlap.id})."
+            )
+
+    # Compare-and-set: only one worker can move a row out of ``pending``.
+    # This is what makes concurrent double-approval safe even if two
+    # transactions somehow reach this point.
+    moved = db.execute(
+        update(LeaveRequest)
+        .where(
+            LeaveRequest.id == request.id,
+            LeaveRequest.status == LeaveStatus.PENDING,
+        )
+        .values(
+            status=target,
+            decided_by=actor.employee_id,
+            decided_at=utcnow(),
+            decision_note=note,
+            updated_at=utcnow(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if moved.rowcount != 1:
+        raise InvalidTransitionError(
+            "This leave request was already decided. Refresh and try again."
+        )
+
+    if target is LeaveStatus.APPROVED:
+        # Atomic conditional deduction; exceeding the balance rolls the whole
+        # transaction (including the status change) back.
+        deducted = balance_service.try_deduct(
+            db,
+            request.employee_id,
+            request.leave_type_id,
+            request.leave_year,
+            request.working_days,
+        )
+        if not deducted:
+            raise InsufficientBalanceError(
+                "The employee no longer has enough leave balance for this request."
+            )
+
+    db.expire(request)
+    db.refresh(request)
+    return request
+
+
+def approve_leave_request(
+    db: Session, actor: Actor, request_id: int, note: str | None = None
+) -> LeaveRequest:
+    return _decide(db, actor, request_id, LeaveStatus.APPROVED, note)
+
+
+def reject_leave_request(
+    db: Session, actor: Actor, request_id: int, note: str | None = None
+) -> LeaveRequest:
+    return _decide(db, actor, request_id, LeaveStatus.REJECTED, note)
 
 
 # --- Querying --------------------------------------------------------------

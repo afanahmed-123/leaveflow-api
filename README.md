@@ -8,9 +8,9 @@ balances can never go negative.
 
 ## Status
 
-Steps 0-3 are complete: scaffolding, pure domain rules, persistence with reference data,
-and leave request submission plus listing. Steps 4-5 (approval/rejection with balance
-deduction, then cancellation/refunds) are next.
+Steps 0-4 are complete: scaffolding, pure domain rules, persistence with reference data,
+leave request submission and listing, and transactional approval/rejection. Step 5
+(cancellation and refunds) is next.
 
 ## Quickstart
 
@@ -55,6 +55,7 @@ curl.exe -H "X-User-Id: 4" http://127.0.0.1:8000/employees
 | `GET` | `/leave-balances?employee_id=&year=` | Self, HR, or a manager |
 | `POST` / `GET` | `/leave-requests` | Any active employee writes (for themselves) |
 | `GET` | `/leave-requests/{id}` | Self, HR, or a manager |
+| `POST` | `/leave-requests/{id}/approve`, `/reject` | Managers only, never their own |
 
 Reading balances provisions any missing rows for that employee, leave type, and year,
 snapshotting `entitled_days` from the leave type at that moment. Editing a leave type
@@ -148,6 +149,39 @@ routers stay thin and services own transaction boundaries.
 5. Cancelling an approved future leave is allowed and refunds the deducted days.
 6. Identity is a development stub (`X-User-Id`) until real authentication is added.
 
+### Approving and rejecting
+
+Managers (never the requester) move a `pending` request to `approved` or `rejected`.
+Approval deducts the request's `working_days`; rejection changes nothing. The optional
+JSON body is `{"note": "..."}`.
+
+| Check | Failure |
+| --- | --- |
+| Caller is a manager and not the requester | `403 FORBIDDEN` / `SELF_APPROVAL_FORBIDDEN` |
+| Request exists | `404 NOT_FOUND` |
+| Request is still `pending` | `409 INVALID_TRANSITION` |
+| Approval: no other **approved** leave overlaps it | `409 OVERLAP` |
+| Approval: balance still covers the days | `409 INSUFFICIENT_BALANCE` |
+
+Only *approved* rows block an approval. Pending rows are already de-duplicated at
+submission, and blocking on them at approval would deadlock two overlapping pending
+requests: each would refuse because of the other, so neither could ever be approved.
+
+### Concurrency
+
+Every request runs in one transaction that begins with SQLite `BEGIN IMMEDIATE`. Decisions
+add three guards on top:
+
+1. **Compare-and-set** — the status moves only `WHERE status = 'pending'`; a second
+   decider matches zero rows and gets `409 INVALID_TRANSITION`.
+2. **Overlap re-check** — an approval that appeared after submission is caught.
+3. **Conditional deduction** — `UPDATE ... WHERE used_days + :n <= entitled_days`, so
+   concurrent approvals cannot over-draw; a failed deduction rolls the status change back.
+
+If a burst of writers exceeds SQLite's 5s lock wait, the database's "locked" error is
+translated to `409 CONCURRENT_MODIFICATION` (retryable) rather than surfacing as a 500.
+`tests/integration/test_concurrency.py` exercises these with real threads.
+
 ## Database safety nets
 
 Constraints in the schema mirror the application rules, so no code path can persist
@@ -157,5 +191,4 @@ case-insensitive employee emails and leave type names, and one row per holiday d
 
 ## Roadmap
 
-- **Step 4:** transactional approval/rejection with concurrency protection.
 - **Step 5:** cancellation, refunds, and end-to-end hardening.

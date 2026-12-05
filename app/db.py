@@ -17,6 +17,7 @@ from collections.abc import Iterator
 
 from fastapi import Request
 from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings, get_settings
@@ -45,6 +46,11 @@ def _begin_immediate(connection) -> None:
     ``BEGIN IMMEDIATE`` serializes writers from the start, so a read used for a
     business decision (overlap check, balance read) cannot go stale before the
     matching write. This is SQLite's answer to ``SELECT ... FOR UPDATE``.
+
+    Waiters rely on the connection's 5s ``busy_timeout``. If a burst exceeds
+    even that, the resulting ``OperationalError`` is translated by the API layer
+    into a retryable 409 rather than escaping as a 500; see
+    ``app.api.errors.lock_contention_handler``.
     """
     connection.exec_driver_sql("BEGIN IMMEDIATE")
 
@@ -99,6 +105,19 @@ def get_db(request: Request) -> Iterator[Session]:
         raise
     finally:
         session.close()
+
+
+def is_lock_contention_error(exc: BaseException) -> bool:
+    """True when an exception is SQLite reporting it could not get the lock.
+
+    Translating this to a retryable 409 (rather than a 500) is a deliberate
+    availability-over-precision trade: the client retrying a short moment later
+    will see the committed result of the transaction that held the lock.
+    """
+    if not isinstance(exc, OperationalError):
+        return False
+    message = str(getattr(exc, "orig", exc)).lower()
+    return "database is locked" in message or "database table is locked" in message
 
 
 def database_is_reachable(engine: Engine) -> bool:

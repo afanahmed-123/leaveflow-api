@@ -12,12 +12,16 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_actor, get_current_user
 from app.db import get_db
-from app.domain.rules import LeaveStatus
+from app.domain.rules import Actor, LeaveStatus
 from app.models import Employee, LeaveRequest
 from app.schemas.common import Page
-from app.schemas.leave_request import LeaveRequestCreate, LeaveRequestOut
+from app.schemas.leave_request import (
+    LeaveDecision,
+    LeaveRequestCreate,
+    LeaveRequestOut,
+)
 from app.services import leave_requests as service
 
 router = APIRouter(prefix="/leave-requests", tags=["leave-requests"])
@@ -71,6 +75,34 @@ def list_leave_requests(
         page=page,
         page_size=page_size,
         total=total,
+    )
+
+
+@router.post("/{request_id}/approve", response_model=LeaveRequestOut)
+def approve_leave_request(
+    request_id: int,
+    db: DbSession,
+    actor: Annotated[Actor, Depends(get_actor)],
+    payload: LeaveDecision | None = None,
+) -> LeaveRequest:
+    """Manager-only. Deducts the working days atomically and can fail with 409
+    for a non-pending request, a newly appeared overlap, or insufficient
+    balance."""
+    return service.approve_leave_request(
+        db, actor, request_id, note=payload.note if payload else None
+    )
+
+
+@router.post("/{request_id}/reject", response_model=LeaveRequestOut)
+def reject_leave_request(
+    request_id: int,
+    db: DbSession,
+    actor: Annotated[Actor, Depends(get_actor)],
+    payload: LeaveDecision | None = None,
+) -> LeaveRequest:
+    """Manager-only. Moves a pending request to rejected without touching balance."""
+    return service.reject_leave_request(
+        db, actor, request_id, note=payload.note if payload else None
     )
 
 

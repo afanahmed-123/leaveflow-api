@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 
-from app.errors import DomainError
+from app.db import is_lock_contention_error
+from app.errors import ConcurrentModificationError, DomainError
 
 
 def error_body(code: str, message: str) -> dict:
@@ -36,6 +38,18 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
     )
 
 
+async def lock_contention_handler(_request: Request, exc: OperationalError) -> JSONResponse:
+    """Database-lock exhaustion is a retryable conflict, not a server fault."""
+    if not is_lock_contention_error(exc):
+        raise exc
+    error = ConcurrentModificationError()
+    return JSONResponse(
+        status_code=error.status_code,
+        content=error_body(error.code, error.message),
+    )
+
+
 def install_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(DomainError, domain_error_handler)
     app.add_exception_handler(HTTPException, http_exception_handler)
+    app.add_exception_handler(OperationalError, lock_contention_handler)

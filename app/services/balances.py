@@ -14,12 +14,12 @@ matters on other databases.
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.errors import NotFoundError
-from app.models import Employee, LeaveBalance, LeaveType
+from app.models import Employee, LeaveBalance, LeaveType, utcnow
 
 
 def get_balance(
@@ -79,6 +79,41 @@ def get_or_create_balance(
 
     db.refresh(balance)
     return balance
+
+
+def try_deduct(
+    db: Session,
+    employee_id: int,
+    leave_type_id: int,
+    year: int,
+    days: int,
+) -> bool:
+    """Atomically reserve ``days`` on a balance row.
+
+    Expressed as a single conditional UPDATE (``used_days + :days <=
+    entitled_days``) rather than read-then-write, so two concurrent approvals
+    cannot both observe the same remaining balance and over-draw it. Returns
+    ``False`` when the row is missing or the entitlement would be exceeded; the
+    caller treats that as ``409 INSUFFICIENT_BALANCE``.
+
+    The in-session object is deliberately not synchronised; callers that need
+    a fresh view should ``expire`` or re-query it.
+    """
+    if days <= 0:
+        return True
+
+    statement = (
+        update(LeaveBalance)
+        .where(
+            LeaveBalance.employee_id == employee_id,
+            LeaveBalance.leave_type_id == leave_type_id,
+            LeaveBalance.year == year,
+            LeaveBalance.used_days + days <= LeaveBalance.entitled_days,
+        )
+        .values(used_days=LeaveBalance.used_days + days, updated_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    return db.execute(statement).rowcount == 1
 
 
 def list_balances_for_employee(

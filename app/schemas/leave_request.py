@@ -26,6 +26,18 @@ class LeaveRequestCreate(StrictModel):
         return self
 
 
+class LeaveDecision(StrictModel):
+    """Optional note attached to an approval or rejection."""
+
+    note: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def trim_note(self) -> LeaveDecision:
+        if self.note is not None:
+            self.note = self.note.strip() or None
+        return self
+
+
 class LeaveRequestOut(StrictModel):
     id: int
     employee_id: int

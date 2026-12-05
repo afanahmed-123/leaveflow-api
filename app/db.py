@@ -1,0 +1,92 @@
+"""Database engine, session factory, and request transaction management.
+
+Design notes
+------------
+* ``get_db`` opens one transaction per HTTP request and commits only if the
+  handler returns normally. A domain error propagates, the transaction rolls
+  back, and the API layer turns it into a JSON error response.
+* On SQLite we issue ``BEGIN IMMEDIATE`` so concurrent writers take the write
+  lock at transaction start. That serializes the "check overlap then insert" and
+  "claim balance then approve" sequences without an application lock. On
+  PostgreSQL the equivalent is ``SELECT ... FOR UPDATE``; see the README.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import Settings, get_settings
+
+
+def _configure_sqlite(dbapi_connection, _connection_record) -> None:
+    # Turn off pysqlite's implicit BEGIN. Otherwise it opens a *deferred*
+    # transaction on the first write, which takes no lock until then and lets
+    # two "check, then insert" transactions interleave. With it off, the
+    # ``begin`` listener below is the only thing that starts transactions.
+    dbapi_connection.isolation_level = None
+
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+    finally:
+        cursor.close()
+
+
+def _begin_immediate(connection) -> None:
+    """Start every SQLite transaction with the write lock already held.
+
+    ``BEGIN IMMEDIATE`` serializes writers from the start, so a read used for a
+    business decision (overlap check, balance read) cannot go stale before the
+    matching write. This is SQLite's answer to ``SELECT ... FOR UPDATE``.
+    """
+    connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def create_engine_from_settings(settings: Settings | None = None) -> Engine:
+    settings = settings or get_settings()
+    kwargs: dict = {"pool_pre_ping": True, "future": True}
+    if settings.is_sqlite:
+        # wait_on_timeout makes a second writer wait for the lock instead of
+        # failing immediately with "database is locked".
+        kwargs["connect_args"] = {"timeout": 5, "check_same_thread": False}
+
+    engine = create_engine(settings.database_url, **kwargs)
+
+    if settings.is_sqlite:
+        event.listen(engine, "connect", _configure_sqlite)
+        event.listen(engine, "begin", _begin_immediate)
+
+    return engine
+
+
+def create_session_factory(engine: Engine) -> sessionmaker[Session]:
+    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+
+
+def get_db(request) -> Iterator[Session]:
+    """FastAPI dependency: one session and one transaction per request."""
+    session_factory: sessionmaker[Session] = request.app.state.session_factory
+    session = session_factory()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def database_is_reachable(engine: Engine) -> bool:
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        return True
+    except Exception:  # pragma: no cover - depends on live driver failures
+        return False
